@@ -45,7 +45,7 @@ func init() {
 	hostinfo.SetApp("caddy")
 }
 
-func getTCPListener(c context.Context, network string, host string, portRange string, portOffset uint, _ net.ListenConfig) (any, error) {
+func getTCPListener(c context.Context, network string, host string, portRange string, portOffset uint, config net.ListenConfig) (any, error) {
 	ctx, ok := c.(caddy.Context)
 	if !ok {
 		return nil, fmt.Errorf("context is not a caddy.Context: %T", c)
@@ -76,13 +76,15 @@ func getTCPListener(c context.Context, network string, host string, portRange st
 	lnKey := fmt.Sprintf("tailscale/%s:%s:%s", host, network, port)
 
 	sharedLn, _, err := tailscaleListeners.LoadOrNew(lnKey, func() (caddy.Destructor, error) {
-		ln, err := node.Server.Listen(network, ":"+port)
+		ln, err := listenReusable(c, listenerKey(network, addr), network, addr, config, func(_ context.Context, network, addr string) (any, error) {
+			return node.Server.Listen(network, ":"+port)
+		})
 		if err != nil {
 			return nil, err
 		}
 
 		return &tailscaleSharedListener{
-			Listener: ln,
+			Listener: ln.(*fakeCloseListener),
 			key:      lnKey,
 		}, nil
 	})
@@ -96,7 +98,7 @@ func getTCPListener(c context.Context, network string, host string, portRange st
 	}, nil
 }
 
-func getTLSListener(c context.Context, network string, host string, portRange string, portOffset uint, _ net.ListenConfig) (any, error) {
+func getTLSListener(c context.Context, network string, host string, portRange string, portOffset uint, config net.ListenConfig) (any, error) {
 	ctx, ok := c.(caddy.Context)
 	if !ok {
 		return nil, fmt.Errorf("context is not a caddy.Context: %T", c)
@@ -127,13 +129,15 @@ func getTLSListener(c context.Context, network string, host string, portRange st
 	lnKey := fmt.Sprintf("tailscale+tls/%s:%s:%s", host, network, port)
 
 	sharedLn, _, err := tailscaleListeners.LoadOrNew(lnKey, func() (caddy.Destructor, error) {
-		ln, err := node.Server.Listen(network, ":"+port)
+		ln, err := listenReusable(c, listenerKey(network, addr), network, addr, config, func(_ context.Context, network, addr string) (any, error) {
+			return node.Server.Listen(network, ":"+port)
+		})
 		if err != nil {
 			return nil, err
 		}
 
 		localClient, _ := node.LocalClient()
-		tlsLn := tls.NewListener(ln, &tls.Config{
+		tlsLn := tls.NewListener(ln.(*fakeCloseListener), &tls.Config{
 			GetCertificate: localClient.GetCertificate,
 		})
 
@@ -152,7 +156,7 @@ func getTLSListener(c context.Context, network string, host string, portRange st
 	}, nil
 }
 
-func getUDPListener(c context.Context, network string, host string, portRange string, portOffset uint, _ net.ListenConfig) (any, error) {
+func getUDPListener(c context.Context, network string, host string, portRange string, portOffset uint, config net.ListenConfig) (any, error) {
 	ctx, ok := c.(caddy.Context)
 	if !ok {
 		return nil, fmt.Errorf("context is not a caddy.Context: %T", c)
@@ -221,13 +225,15 @@ func getUDPListener(c context.Context, network string, host string, portRange st
 			return nil, fmt.Errorf("no suitable Tailscale IP address found for UDP listener")
 		}
 
-		pc, err := node.Server.ListenPacket(network, ap.String())
+		pc, err := listenReusable(c, listenerKey(network, addr), network, addr, config, func(_ context.Context, network, addr string) (any, error) {
+			return node.Server.ListenPacket(network, ap.String())
+		})
 		if err != nil {
 			return nil, err
 		}
 
 		return &tailscaleSharedPacketConn{
-			PacketConn: pc,
+			PacketConn: pc.(*fakeClosePacketConn),
 			key:        lnKey,
 		}, nil
 	})
@@ -291,7 +297,7 @@ func getNode(ctx caddy.Context, name string) (*tailscaleNode, error) {
 		if s.Dir, err = getStateDir(name, app); err != nil {
 			return nil, err
 		}
-		if err := os.MkdirAll(s.Dir, 0700); err != nil {
+		if err := os.MkdirAll(s.Dir, 0o700); err != nil {
 			return nil, err
 		}
 
